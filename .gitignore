@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+
+# Local runtime DB & generated batches
+data/warehouse/*.duckdb
+data/warehouse/*.duckdb.wal
+data/incoming/*.csv
+
+# Environment & IDE
+.env
+.vscode/
+.DS_Store
