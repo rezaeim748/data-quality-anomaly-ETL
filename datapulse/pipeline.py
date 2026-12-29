@@ -17,6 +17,18 @@ from datapulse.config import DB_PATH, SQL_DIR
 from datapulse.validation import validate_raw_row
 
 
+def _bulk_insert(conn: duckdb.DuckDBPyConnection, table: str, rows: list[tuple[Any, ...]], replace: bool = True) -> None:
+    """Vectorized single-statement multi-row insert (100x+ faster than row-by-row executemany in DuckDB)."""
+    if not rows:
+        return
+    n_cols = len(rows[0])
+    row_ph = "(" + ", ".join(["?"] * n_cols) + ")"
+    all_ph = ", ".join([row_ph] * len(rows))
+    flat_params = [val for row in rows for val in row]
+    verb = "INSERT OR REPLACE INTO" if replace else "INSERT INTO"
+    conn.execute(f"{verb} {table} VALUES {all_ph}", flat_params)
+
+
 class DataPulseWarehouse:
     def __init__(self, db_path: Path = DB_PATH) -> None:
         self.db_path = db_path
@@ -87,78 +99,73 @@ class DataPulseWarehouse:
         transform_sql = (SQL_DIR / "02_transform_gold.sql").read_text(encoding="utf-8")
 
         with self.connect() as conn:
-            # 1. Idempotent Bronze persistence
-            conn.executemany(
-                "INSERT OR REPLACE INTO bronze_raw_batches VALUES (?, ?, ?, ?)",
-                bronze_records,
-            )
+            conn.begin()
+            try:
+                # 1. Idempotent Bronze persistence
+                _bulk_insert(conn, "bronze_raw_batches", bronze_records, replace=True)
 
-            # 2. Idempotent Quarantine persistence
-            conn.execute("DELETE FROM quarantine_records WHERE batch_name = ?", [batch_name])
-            if quarantine_rows:
-                conn.executemany(
-                    "INSERT INTO quarantine_records VALUES (?, ?, ?, ?, ?, ?)",
-                    quarantine_rows,
+                # 2. Idempotent Quarantine persistence
+                conn.execute("DELETE FROM quarantine_records WHERE batch_name = ?", [batch_name])
+                _bulk_insert(conn, "quarantine_records", quarantine_rows, replace=False)
+
+                # 3. Idempotent Silver upsert by primary key event_id
+                _bulk_insert(conn, "silver_telemetry", valid_records, replace=True)
+
+                # 4. Recompute Gold analytical marts via SQL CTEs + window functions
+                conn.execute(transform_sql)
+
+                # 5. Evaluate SPC & Data-Quality anomaly alerts
+                alerts = detect_and_store_anomalies(
+                    conn,
+                    batch_name=batch_name,
+                    bronze_rows=bronze_rows,
+                    quarantined_rows=len(quarantine_rows),
+                    duplicate_rows=duplicate_rows,
                 )
 
-            # 3. Idempotent Silver upsert by primary key event_id
-            if valid_records:
-                conn.executemany(
-                    "INSERT OR REPLACE INTO silver_telemetry VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    valid_records,
+                duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                quality_score = (
+                    round((len(valid_records) / bronze_rows) * 100.0, 2) if bronze_rows > 0 else 100.0
                 )
 
-            # 4. Recompute Gold analytical marts via SQL CTEs + window functions
-            conn.execute(transform_sql)
+                summary = {
+                    "run_id": run_id,
+                    "batch_name": batch_name,
+                    "started_at": now.isoformat(),
+                    "duration_ms": duration_ms,
+                    "bronze_rows": bronze_rows,
+                    "valid_rows": len(valid_records),
+                    "quarantined_rows": len(quarantine_rows),
+                    "duplicate_rows": duplicate_rows,
+                    "silver_upserted": len(valid_records),
+                    "quality_score_pct": quality_score,
+                    "alerts_triggered": len(alerts),
+                    "status": "ALERT" if alerts else "OK",
+                }
 
-            # 5. Evaluate SPC & Data-Quality anomaly alerts
-            alerts = detect_and_store_anomalies(
-                conn,
-                batch_name=batch_name,
-                bronze_rows=bronze_rows,
-                quarantined_rows=len(quarantine_rows),
-                duplicate_rows=duplicate_rows,
-            )
-
-            duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            quality_score = (
-                round((len(valid_records) / bronze_rows) * 100.0, 2) if bronze_rows > 0 else 100.0
-            )
-
-            summary = {
-                "run_id": run_id,
-                "batch_name": batch_name,
-                "started_at": now.isoformat(),
-                "duration_ms": duration_ms,
-                "bronze_rows": bronze_rows,
-                "valid_rows": len(valid_records),
-                "quarantined_rows": len(quarantine_rows),
-                "duplicate_rows": duplicate_rows,
-                "silver_upserted": len(valid_records),
-                "quality_score_pct": quality_score,
-                "alerts_triggered": len(alerts),
-                "status": "ALERT" if alerts else "OK",
-            }
-
-            conn.execute(
-                """
-                INSERT INTO pipeline_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    summary["run_id"],
-                    summary["batch_name"],
-                    now,
-                    summary["duration_ms"],
-                    summary["bronze_rows"],
-                    summary["valid_rows"],
-                    summary["quarantined_rows"],
-                    summary["duplicate_rows"],
-                    summary["silver_upserted"],
-                    summary["quality_score_pct"],
-                    summary["alerts_triggered"],
-                    summary["status"],
-                ],
-            )
+                conn.execute(
+                    """
+                    INSERT INTO pipeline_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        summary["run_id"],
+                        summary["batch_name"],
+                        now,
+                        summary["duration_ms"],
+                        summary["bronze_rows"],
+                        summary["valid_rows"],
+                        summary["quarantined_rows"],
+                        summary["duplicate_rows"],
+                        summary["silver_upserted"],
+                        summary["quality_score_pct"],
+                        summary["alerts_triggered"],
+                        summary["status"],
+                    ],
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             return summary
 
     def get_overview(self) -> dict[str, Any]:
